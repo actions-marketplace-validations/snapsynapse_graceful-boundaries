@@ -1,21 +1,52 @@
 # Graceful Boundaries
 
-A specification for how services communicate their operational limits to humans and autonomous agents.
-
-**[gracefulboundaries.dev](https://gracefulboundaries.dev)**
+APIs that return vague `429`, `403`, and `500` responses make autonomous agents retry blindly. Graceful Boundaries grades those responses and names the smallest fix.
 
 [![License: CC-BY-4.0](https://img.shields.io/badge/License-CC--BY--4.0-lightgrey.svg)](https://creativecommons.org/licenses/by/4.0/)
-[![Version](https://img.shields.io/badge/version-1.5.1-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.4-blue.svg)](CHANGELOG.md)
 [![Tests](https://img.shields.io/github/actions/workflow/status/snapsynapse/graceful-boundaries/test.yml?label=tests)](https://github.com/snapsynapse/graceful-boundaries/actions)
-[![ClawHub](https://img.shields.io/badge/ClawHub-83%20installs-blue)](https://clawhub.ai/snapsynapse/graceful-boundaries)
+[![ClawHub](https://img.shields.io/badge/ClawHub-audit%20skill-blue)](https://clawhub.ai/snapsynapse/skills/graceful-boundaries)
+
+## Grade any API in 10 seconds
+
+Literal
+```bash
+npx graceful-boundaries check https://siteline.to
+```
+Verified against the live reference implementation:
+```text
+Limits Discovery:
+  /api/limits: FOUND (6 endpoints, well-formed: true, cacheable: true)
+  /.well-known/limits: NOT FOUND (404)
+
+Confirmed conformance level: Level 4
+
+Next step: none. Level 4 is the highest conformance level.
+```
+The checker has no runtime dependencies. A failed check reports what is missing, gives you the smallest change that raises the level, and includes a pasteable example. Use `--json` for the same result in CI or agent workflows.
+
+## Add the check to CI
+
+Replace: `https://staging.your-service.example` -> the deployed service URL to check
+
+Customize
+```yaml
+- uses: snapsynapse/graceful-boundaries@v1
+  with:
+    url: https://staging.your-service.example
+    min-level: "2"
+```
+This fails the job when the deployed service falls below Level 2. Levels 2 and 4 are confirmable passively; Levels 1 and 3 require observing a live refusal.
+
+Graceful Boundaries is also an open specification. Its fields are [RFC 9457 Problem Details extension members](docs/rfc9457-profile.md), so an API that already emits `application/problem+json` can adopt it without replacing its error pipeline.
 
 ## Who this is for
 
-API and service operators, plus the agent builders calling them, who need operational limits expressed in a way autonomous callers can actually act on.
+API and service operators, plus the agent builders calling them, who need operational limits expressed in a way autonomous callers can act on.
 
 ## What problem it solves
 
-Services signal limits with status codes (429, 403, 500) that agents can't interpret, so agents retry blindly and the waste compounds. Graceful Boundaries is a specification for communicating operational limits to humans and autonomous agents.
+Services signal limits with status codes that agents cannot interpret, so agents retry blindly and the waste compounds. Graceful Boundaries defines proactive discovery, structured refusal, and constructive guidance for those limits.
 
 ## Canonical URL
 
@@ -141,7 +172,7 @@ npx graceful-boundaries check https://your-service.com --check-cloaking
 
 ![Checker output: Siteline confirms Level 4, Google confirms Level 0](imgs/checker-demo.svg)
 
-Or clone and run from the project root with `node evals/check.js <url>`. Run the unit test suite (256 tests, no dependencies):
+Or clone and run from the project root with `node evals/check.js <url>`. Run the unit test suite (270 tests, no dependencies):
 
 ```bash
 npm test
@@ -159,6 +190,21 @@ The repo doubles as a composite GitHub Action. Add a job that fails when your de
 ```
 
 Levels 2 and 4 are confirmable passively and make reliable CI gates; Levels 1 and 3 require observing a live refusal (see [CONFORMANCE.md](CONFORMANCE.md)).
+
+### Every run ends with the next step
+
+The checker does not stop at what is missing. It names the single smallest change that raises your level, and gives you the code to paste:
+
+```text
+Next step:
+  You are Level 0. Add a limits discovery endpoint at /api/limits or /.well-known/limits, listing each public endpoint's limits.
+  That reaches Level 2.
+
+  Guide:   https://gracefulboundaries.dev/docs/implementation-guide.md#level-2-discoverable
+  Example: examples/limits/saas-api.json
+```
+
+`--json` carries the same content in a `nextStep` object (`currentLevel`, `nextLevel`, `summary`, `action`, `guideUrl`, `example`, `snippet`, `verifiable`) so CI and agents can surface it. `verifiable` is `false` when the next level needs a live refusal and so cannot be confirmed by another passive run.
 
 ## Assistant guide
 
@@ -239,6 +285,8 @@ npx graceful-boundaries check https://siteline.to
 
 Services implementing the spec are listed in [ADOPTERS.md](ADOPTERS.md), which also covers how to add yours and embed a conformance badge.
 
+The [adoption validation plan](docs/adoption-validation.md) defines the evidence required before deferred fields or extensions are promoted. Registered services are rechecked weekly, with point-in-time JSON results retained as workflow artifacts rather than presented as certification.
+
 ## Security
 
 The specification includes a [threat model and security audit](SECURITY-AUDIT.md) covering rate limit calibration attacks, security posture disclosure, validation oracles, content cloaking via agent-signaling headers, action boundary risks, untrusted machine-readable guidance, and other considerations (SC-1 through SC-16), all addressed in the spec.
@@ -249,7 +297,7 @@ Graceful Boundaries is free and open. If your team relies on this spec, consider
 
 ## License
 
-CC-BY-4.0. Use it, adapt it, build on it. Attribution required.
+The specification and documentation are CC-BY-4.0. The checker and reference code are MIT licensed. See [LICENSE-SPEC](LICENSE-SPEC) and [LICENSE](LICENSE).
 
 ## About
 
@@ -257,6 +305,6 @@ Graceful Boundaries is a [PAICE.work](https://paice.work/) project. PAICE.work P
 
 The patterns in this spec emerged from building [Siteline](https://siteline.to/), an AI agent readiness scanner, where the quality of the refusal matters as much as the enforcement.
 
-The conformance audit skill is available on **[ClawHub](https://clawhub.ai/snapsynapse/graceful-boundaries)**.
+The conformance audit skill is available on **[ClawHub](https://clawhub.ai/snapsynapse/skills/graceful-boundaries)**.
 
 See also: **[GuideCheck](https://guidecheck.org/)** -- human-verifiable assistant guides, and **[Skill Provenance](https://skillprovenance.dev/)** -- version identity that travels with agent skill bundles. Also PAICE.work projects.

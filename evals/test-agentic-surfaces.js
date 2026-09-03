@@ -51,6 +51,16 @@ function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
+/**
+ * Latest released version in CHANGELOG.md: the first `## [x.y.z]` heading that
+ * follows `## Unreleased`. Content under Unreleased is permitted and skipped,
+ * so pending entries can be recorded before a version is cut.
+ */
+function latestChangelogRelease(changelog) {
+  const match = changelog.match(/## Unreleased\b[\s\S]*?\n## \[([^\]]+)\]/);
+  return match ? match[1] : null;
+}
+
 function countUnitTests() {
   const evalsDir = path.join(repoRoot, "evals");
   const staticTests = fs.readdirSync(evalsDir)
@@ -102,6 +112,13 @@ test("agentic surfaces disclosure names the GuideCheck implementation", () => {
     "canonical guide URL must be disclosed"
   );
   assert(guide.includes("verifier-conformance: human-verifiable-assistant-guide-verifier >=0.3.0, <0.4.0"));
+
+  const canonical = "https://clawhub.ai/snapsynapse/skills/graceful-boundaries";
+  for (const file of ["README.md", "index.html", "PROJECT_CONTEXT.md", "distribution/clawhub/skill-card.md"]) {
+    const content = readRepoFile(file);
+    assert(content.includes(canonical), `${file} must link to the canonical ClawHub listing`);
+    assert(!content.includes("https://clawhub.ai/snapsynapse/graceful-boundaries"), `${file} must not use the legacy ClawHub path`);
+  }
 });
 
 test("checker CLI parses --check-cloaking as an explicit advisory flag", () => {
@@ -171,10 +188,176 @@ test("GitHub Action passes inputs through environment variables", () => {
   assert(!/\$\{\{\s*inputs\./.test(runBlock), "run block must not interpolate action inputs directly");
 });
 
+test("release version is consistent across published surfaces", () => {
+  const packageVersion = JSON.parse(readRepoFile("package.json")).version;
+  const checks = {
+    "spec.md": /^\*\*Version:\*\* (\S+)$/m,
+    "README.md": /version-(\d+\.\d+\.\d+)-blue/,
+    "index.html": /<span class="version">v(\d+\.\d+\.\d+)<\/span>/,
+    "llms.txt": /^- Version: (\S+)$/m,
+    "MANIFEST.yaml": /^spec_version: (\S+)$/m,
+    "CLAUDE.md": /Spec version \*\*(\d+\.\d+\.\d+)\*\*/,
+    "PROJECT_CONTEXT.md": /Spec version \*\*(\d+\.\d+\.\d+)\*\*/,
+  };
+
+  for (const [file, pattern] of Object.entries(checks)) {
+    const match = readRepoFile(file).match(pattern);
+    assert(match, `${file} must disclose a machine-checkable release version`);
+    assert.strictEqual(match[1], packageVersion, `${file} version must match package.json`);
+  }
+
+  const latest = latestChangelogRelease(readRepoFile("CHANGELOG.md"));
+  assert(latest, "CHANGELOG.md must list the latest release after Unreleased");
+  assert.strictEqual(latest, packageVersion, "latest changelog release must match package.json");
+
+  const specDate = readRepoFile("spec.md").match(/^\*\*Date:\*\* (\d{4}-\d{2}-\d{2})$/m);
+  assert(specDate, "spec.md must disclose an ISO release date");
+  const dateChecks = {
+    "CHANGELOG.md": new RegExp(`^## \\[${packageVersion.replace(/\./g, "\\.")}\\] - (${specDate[1]})$`, "m"),
+    "index.html": new RegExp(`<time datetime="(${specDate[1]})">`),
+    "llms.txt": new RegExp(`^- Updated: (${specDate[1]})$`, "m"),
+    "MANIFEST.yaml": new RegExp(`^date: (${specDate[1]})$`, "m"),
+  };
+  for (const [file, pattern] of Object.entries(dateChecks)) {
+    assert(pattern.test(readRepoFile(file)), `${file} release date must match spec.md`);
+  }
+
+  const manifestSpecUrl = readRepoFile("MANIFEST.yaml").match(/^spec_url: (\S+)$/m);
+  assert(manifestSpecUrl, "MANIFEST.yaml must disclose the canonical public spec URL");
+  assert.strictEqual(
+    manifestSpecUrl[1],
+    "https://gracefulboundaries.dev/spec.md",
+    "canonical public spec URL must use the deployed markdown endpoint"
+  );
+  const specUrlSurfaces = [
+    "RELEASE_CHECKLIST.md",
+    "schema/limits.schema.json",
+    "schema/refusal.schema.json",
+    "schema/refusal-429.schema.json",
+    "examples/middleware/express/graceful-boundaries.js",
+    "examples/middleware/fastapi/graceful_boundaries.py",
+    "examples/middleware/hono/graceful-boundaries.js",
+    "examples/middleware/workers/graceful-boundaries.js",
+    "examples/middleware/workers/README.md",
+  ];
+  for (const file of specUrlSurfaces) {
+    const content = readRepoFile(file);
+    assert(content.includes(manifestSpecUrl[1]), `${file} must use the canonical public spec URL`);
+    assert(
+      !/https:\/\/gracefulboundaries\.dev\/spec(?!\.md)/.test(content),
+      `${file} must not reference an undeployed spec URL`
+    );
+  }
+  // Index policy (ops/search-indexing.md): HTML sitemap membership is reserved
+  // for canonical HTML search targets. The spec is published as raw markdown at
+  // the canonical URL asserted above, and is deliberately not an index target.
+  // Freshness agreement for "/" is enforced by scripts/check-search.mjs.
+  const sitemap = readRepoFile("sitemap.xml");
+  assert(
+    !sitemap.includes(`<loc>${manifestSpecUrl[1]}</loc>`),
+    "sitemap.xml must not list the raw spec URL as an HTML index target"
+  );
+  const sitemapLocs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  assert.deepStrictEqual(
+    sitemapLocs,
+    ["https://gracefulboundaries.dev/"],
+    "sitemap.xml must list exactly the canonical HTML search targets"
+  );
+});
+
+test("changelog release lookup tolerates a populated Unreleased section", () => {
+  const populated = [
+    "# Changelog",
+    "",
+    "## Unreleased",
+    "",
+    "### Added",
+    "- A pending entry recorded before the version is cut.",
+    "",
+    "### Fixed",
+    "- Another pending entry.",
+    "",
+    "## [1.5.3] - 2026-07-21",
+    "",
+    "### Fixed",
+    "- Something released.",
+    "",
+    "## [1.5.2] - 2026-07-21",
+    "",
+  ].join("\n");
+  assert.strictEqual(
+    latestChangelogRelease(populated),
+    "1.5.3",
+    "entries under Unreleased must not hide the latest release"
+  );
+
+  const empty = "# Changelog\n\n## Unreleased\n\n## [1.5.3] - 2026-07-21\n";
+  assert.strictEqual(latestChangelogRelease(empty), "1.5.3", "empty Unreleased must still resolve");
+
+  const noRelease = "# Changelog\n\n## Unreleased\n\n### Added\n- Only pending work.\n";
+  assert.strictEqual(latestChangelogRelease(noRelease), null, "a changelog with no release must not match");
+});
+
+test("Skill Provenance manifest hashes match both skill files", () => {
+  const manifest = readRepoFile("MANIFEST.yaml");
+  const blocks = manifest.split(/\n  - name: /).slice(1);
+
+  for (const skillFile of ["SKILL.md", "SKILL-builder.md"]) {
+    const block = blocks.find((candidate) => candidate.includes(`\n    file: ${skillFile}\n`));
+    assert(block, `MANIFEST.yaml must inventory ${skillFile}`);
+    const declared = block.match(/\n    sha256: ([a-f0-9]{64})\n/);
+    assert(declared, `MANIFEST.yaml must declare a SHA-256 for ${skillFile}`);
+    assert.strictEqual(declared[1], sha256(readRepoFile(skillFile)), `${skillFile} hash must match MANIFEST.yaml`);
+  }
+
+  const build = spawnSync(process.execPath, ["scripts/build-clawhub-package.mjs"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.strictEqual(build.status, 0, build.stderr || build.stdout);
+
+  const outputDir = path.join(repoRoot, "build", "clawhub-graceful-boundaries");
+  assert.deepStrictEqual(
+    fs.readdirSync(outputDir).sort(),
+    ["MANIFEST.yaml", "SKILL.md", "skill-card.md"],
+    "ClawHub package must contain only the audit skill and its consumer metadata"
+  );
+  assert.strictEqual(fs.readFileSync(path.join(outputDir, "SKILL.md"), "utf8"), readRepoFile("SKILL.md"));
+
+  const consumerManifest = fs.readFileSync(path.join(outputDir, "MANIFEST.yaml"), "utf8");
+  const packageVersion = JSON.parse(readRepoFile("package.json")).version;
+  assert(consumerManifest.includes(`registry_version: ${packageVersion}`), "consumer manifest version must match package.json");
+  assert(consumerManifest.includes(`hash: sha256:${sha256(readRepoFile("SKILL.md"))}`), "consumer manifest hash must match SKILL.md");
+  assert(consumerManifest.includes("license_text: CC-BY-4.0"), "consumer manifest must disclose the skill text license");
+  assert(consumerManifest.includes("license_code_examples: MIT"), "consumer manifest must disclose the embedded-code license");
+  assert(!consumerManifest.includes("prepared-not-published"), "consumer manifest must not embed transient publication status");
+
+  const skillCard = fs.readFileSync(path.join(outputDir, "skill-card.md"), "utf8");
+  assert(skillCard.includes(`${packageVersion} (source: repository release metadata)`), "skill card version must match package.json");
+  assert(!skillCard.includes("MIT-0"), "skill card must not claim a license the repository does not grant");
+  assert(!skillCard.includes("{{REGISTRY_VERSION}}"), "built skill card must not contain a version placeholder");
+});
+
+test("adopter revalidation workflow covers every registered service", () => {
+  const adopters = readRepoFile("ADOPTERS.md");
+  const workflow = readRepoFile(".github/workflows/adopter-revalidation.yml");
+  const urls = [...adopters.matchAll(/\[[^\]]+\]\((https:\/\/[^)]+)\)\s*\|\s*[0-4]/g)]
+    .map((match) => match[1]);
+
+  assert(urls.length > 0, "ADOPTERS.md must contain at least one registered service");
+  for (const url of urls) {
+    assert(workflow.includes(`url: ${url}`), `${url} must be present in the adopter revalidation matrix`);
+  }
+  assert(workflow.includes("schedule:"), "adopter revalidation must run on a schedule");
+  assert(workflow.includes("workflow_dispatch:"), "adopter revalidation must support manual runs");
+  assert(workflow.includes("actions/upload-artifact@v4"), "adopter revalidation must retain JSON evidence");
+  assert(workflow.includes("timeout-minutes:"), "live adopter checks must have a bounded job timeout");
+});
+
 test("public docs disclose the current unit test count", () => {
   const count = countUnitTests();
   const expected = `${count} tests`;
-  for (const file of ["README.md", "CONFORMANCE.md", "AGENTS.md", "CLAUDE.md", "index.html"]) {
+  for (const file of ["README.md", "CONFORMANCE.md", "AGENTS.md", "CLAUDE.md", "index.html", "RELEASE_CHECKLIST.md", ".github/PULL_REQUEST_TEMPLATE.md"]) {
     assert(readRepoFile(file).includes(expected), `${file} must include ${expected}`);
   }
 });
