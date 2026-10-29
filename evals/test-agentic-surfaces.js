@@ -14,7 +14,8 @@ const { spawnSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { parseArgs } = require("./check.js");
+const { parseArgs, validateBaseUrl, isUnreachable } = require("./check.js");
+const { renderLlmsFull, SOURCES: LLMS_FULL_SOURCES } = require("../scripts/build-llms-full.js");
 
 const repoRoot = path.resolve(__dirname, "..");
 
@@ -103,10 +104,20 @@ test("GuideCheck verification SHA is disclosed consistently", () => {
 test("agentic surfaces disclosure names the GuideCheck implementation", () => {
   const guide = readRepoFile("assistant-guide.txt");
   const surfaces = readRepoFile("docs/agentic-surfaces.md");
+  const packageVersion = JSON.parse(readRepoFile("package.json")).version;
+  const guideVersion = guide.match(/^guide-version: (\S+)$/m);
 
   assert(surfaces.includes("human-verifiable-assistant-guide"), "profile must be disclosed");
   assert(surfaces.includes("0.3.0"), "profile version must be disclosed");
-  assert(surfaces.includes("1.1.0"), "guide version must be disclosed");
+  assert(guideVersion, "guide version metadata must be present");
+  assert(
+    surfaces.includes(`- Guide version: \`${guideVersion[1]}\``),
+    "current guide version must be disclosed"
+  );
+  assert(
+    guide.split("\n").includes(`applies-to: graceful-boundaries ${packageVersion}`),
+    "assistant guide applicability must match the package version"
+  );
   assert(
     surfaces.includes("https://gracefulboundaries.dev/.well-known/assistant-guide.txt"),
     "canonical guide URL must be disclosed"
@@ -114,7 +125,7 @@ test("agentic surfaces disclosure names the GuideCheck implementation", () => {
   assert(guide.includes("verifier-conformance: human-verifiable-assistant-guide-verifier >=0.3.0, <0.4.0"));
 
   const canonical = "https://clawhub.ai/snapsynapse/skills/graceful-boundaries";
-  for (const file of ["README.md", "index.html", "PROJECT_CONTEXT.md", "distribution/clawhub/skill-card.md"]) {
+  for (const file of ["README.md", "index.html", "PROJECT_CONTEXT.md"]) {
     const content = readRepoFile(file);
     assert(content.includes(canonical), `${file} must link to the canonical ClawHub listing`);
     assert(!content.includes("https://clawhub.ai/snapsynapse/graceful-boundaries"), `${file} must not use the legacy ClawHub path`);
@@ -177,6 +188,93 @@ test("checker CLI exits before network access for invalid --min-level", () => {
   assert(!result.stderr.includes("Checking limits discovery"), "invalid arguments should fail before network checks");
 });
 
+test("checker CLI rejects invalid target URLs before network access", () => {
+  for (const value of ["not-a-url", "example.com", "ftp://example.com", "https://"]) {
+    const validation = validateBaseUrl(value);
+    assert.strictEqual(validation.ok, false, `expected ${value} to be rejected`);
+    assert(validation.error.includes("https://"), "error should show the expected URL form");
+    const options = parseArgs(["node", "evals/check.js", value]);
+    assert.strictEqual(options.baseUrl, null);
+    assert(options.errors.length === 1, `expected one parse error for ${value}`);
+  }
+  assert.deepStrictEqual(validateBaseUrl("https://example.com/"), { ok: true, url: "https://example.com" });
+
+  const result = spawnSync(process.execPath, ["evals/check.js", "not-a-url"], { cwd: repoRoot, encoding: "utf8" });
+  assert.strictEqual(result.status, 1, `expected exit 1, got ${result.status}`);
+  assert(result.stderr.includes('Invalid URL "not-a-url"'), result.stderr);
+  assert(!result.stderr.includes("Checking limits discovery"), "invalid URLs should fail before network checks");
+  assert(!result.stdout.includes("Confirmed conformance level"), "invalid URLs must not receive a level");
+});
+
+test("unreachable targets are distinguished from Level 0", () => {
+  assert.strictEqual(isUnreachable([
+    { path: "/api/limits", status: 0, found: false, error: "fetch failed", networkError: true },
+    { path: "/.well-known/limits", status: 0, found: false, error: "fetch failed", networkError: true },
+  ]), true);
+  assert.strictEqual(isUnreachable([
+    { path: "/api/limits", status: 0, found: false, error: "fetch failed", networkError: true },
+    { path: "/.well-known/limits", status: 404, found: false },
+  ]), false, "any HTTP response means the service was reached");
+  assert.strictEqual(isUnreachable([
+    { path: "/api/limits", status: 200, found: false, error: "Unexpected token <", networkError: false },
+  ]), false, "a non-JSON 200 body is reachable, not a network failure");
+  assert.strictEqual(isUnreachable([]), false);
+});
+
+test("checker CLI exits 3 with no level when the target is unreachable", () => {
+  // Port 9 (discard) on loopback refuses connections without external network access.
+  const result = spawnSync(
+    process.execPath,
+    ["evals/check.js", "http://127.0.0.1:9", "--json", "--min-level", "2"],
+    { cwd: repoRoot, encoding: "utf8", timeout: 30000 }
+  );
+  assert.strictEqual(result.status, 3, `expected exit 3, got ${result.status}: ${result.stderr}`);
+  const report = JSON.parse(result.stdout);
+  assert.strictEqual(report.reachable, false);
+  assert.strictEqual(report.conformanceLevel, null);
+  assert.strictEqual(report.nextStep, null);
+  assert(report.notes.some((note) => note.includes("No conformance level assigned")), "report should explain the missing level");
+});
+
+test("checker usage shows the invoking command", () => {
+  const direct = spawnSync(process.execPath, ["evals/check.js"], { cwd: repoRoot, encoding: "utf8" });
+  assert.strictEqual(direct.status, 1);
+  assert(direct.stderr.includes("Usage: node evals/check.js <base-url>"), direct.stderr);
+  const viaBin = spawnSync(process.execPath, ["bin/cli.js", "check"], { cwd: repoRoot, encoding: "utf8" });
+  assert.strictEqual(viaBin.status, 1);
+  assert(viaBin.stderr.includes("Usage: npx graceful-boundaries check <base-url>"), viaBin.stderr);
+});
+
+test("llms-full.txt matches its generated sources", () => {
+  const committed = readRepoFile("llms-full.txt");
+  assert.strictEqual(committed, renderLlmsFull(repoRoot), "llms-full.txt is stale; run npm run build:llms-full");
+  for (const source of LLMS_FULL_SOURCES) {
+    assert(committed.includes(`Source: ${source.path} `), `llms-full.txt must include ${source.path}`);
+  }
+  assert(readRepoFile("llms.txt").includes("https://gracefulboundaries.dev/llms-full.txt"), "llms.txt must link llms-full.txt");
+});
+
+test("security.txt is RFC 9116 shaped, unexpired, and matches SECURITY.md", () => {
+  const text = readRepoFile(".well-known/security.txt");
+  const fields = {};
+  for (const line of text.split("\n")) {
+    const match = line.match(/^([A-Za-z-]+): (.+)$/);
+    if (match) (fields[match[1]] ||= []).push(match[2]);
+  }
+  assert(fields.Contact && fields.Contact.length > 0, "Contact is required");
+  assert(fields.Expires && fields.Expires.length === 1, "exactly one Expires is required");
+  const expires = Date.parse(fields.Expires[0]);
+  assert(!Number.isNaN(expires), "Expires must be an RFC 3339 timestamp");
+  assert(expires > Date.now(), `security.txt expired on ${fields.Expires[0]}; refresh Expires`);
+  assert(expires - Date.now() <= 366 * 24 * 3600 * 1000, "Expires should be at most a year ahead (RFC 9116 section 2.5.5)");
+  assert.deepStrictEqual(fields.Canonical, ["https://gracefulboundaries.dev/.well-known/security.txt"]);
+  const policy = readRepoFile("SECURITY.md");
+  for (const contact of fields.Contact) {
+    assert(/^(mailto:|https:\/\/)/.test(contact), `Contact must be a mailto: or https: URI: ${contact}`);
+    assert(policy.includes(contact.replace(/^mailto:/, "")), `SECURITY.md must name ${contact}`);
+  }
+});
+
 test("GitHub Action passes inputs through environment variables", () => {
   const action = readRepoFile("action.yml");
   const runBlock = action.split("run: |")[1] || "";
@@ -198,6 +296,7 @@ test("release version is consistent across published surfaces", () => {
     "MANIFEST.yaml": /^spec_version: (\S+)$/m,
     "CLAUDE.md": /Spec version \*\*(\d+\.\d+\.\d+)\*\*/,
     "PROJECT_CONTEXT.md": /Spec version \*\*(\d+\.\d+\.\d+)\*\*/,
+    "CITATION.cff": /^version: (\S+)$/m,
   };
 
   for (const [file, pattern] of Object.entries(checks)) {
@@ -212,6 +311,11 @@ test("release version is consistent across published surfaces", () => {
 
   const specDate = readRepoFile("spec.md").match(/^\*\*Date:\*\* (\d{4}-\d{2}-\d{2})$/m);
   assert(specDate, "spec.md must disclose an ISO release date");
+  const citation = readRepoFile("CITATION.cff");
+  const preferredCitation = citation.split(/^preferred-citation:\n/m)[1] || "";
+  assert(new RegExp(`^  version: ${packageVersion.replace(/\./g, "\\.")}$`, "m").test(preferredCitation), "preferred specification citation must match the released version");
+  assert(new RegExp(`^date-released: "${specDate[1]}"$`, "m").test(citation), "root citation must match the released date");
+  assert(new RegExp(`^  date-released: "${specDate[1]}"$`, "m").test(preferredCitation), "preferred citation must match the released date");
   const dateChecks = {
     "CHANGELOG.md": new RegExp(`^## \\[${packageVersion.replace(/\./g, "\\.")}\\] - (${specDate[1]})$`, "m"),
     "index.html": new RegExp(`<time datetime="(${specDate[1]})">`),
@@ -310,17 +414,21 @@ test("Skill Provenance manifest hashes match both skill files", () => {
     assert.strictEqual(declared[1], sha256(readRepoFile(skillFile)), `${skillFile} hash must match MANIFEST.yaml`);
   }
 
+  // A rebuild must remove stale upload inputs from earlier producer versions.
+  const outputDir = path.join(repoRoot, "build", "clawhub-graceful-boundaries");
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(path.join(outputDir, "skill-card.md"), "Stale registry-generated card\n");
+  fs.writeFileSync(path.join(outputDir, "SKILL-builder.md"), "Not part of the audit package\n");
   const build = spawnSync(process.execPath, ["scripts/build-clawhub-package.mjs"], {
     cwd: repoRoot,
     encoding: "utf8",
   });
   assert.strictEqual(build.status, 0, build.stderr || build.stdout);
 
-  const outputDir = path.join(repoRoot, "build", "clawhub-graceful-boundaries");
   assert.deepStrictEqual(
     fs.readdirSync(outputDir).sort(),
-    ["MANIFEST.yaml", "SKILL.md", "skill-card.md"],
-    "ClawHub package must contain only the audit skill and its consumer metadata"
+    ["MANIFEST.yaml", "SKILL.md"],
+    "ClawHub upload must contain exactly the audit skill and derived manifest; ClawHub generates skill-card.md"
   );
   assert.strictEqual(fs.readFileSync(path.join(outputDir, "SKILL.md"), "utf8"), readRepoFile("SKILL.md"));
 
@@ -328,14 +436,12 @@ test("Skill Provenance manifest hashes match both skill files", () => {
   const packageVersion = JSON.parse(readRepoFile("package.json")).version;
   assert(consumerManifest.includes(`registry_version: ${packageVersion}`), "consumer manifest version must match package.json");
   assert(consumerManifest.includes(`hash: sha256:${sha256(readRepoFile("SKILL.md"))}`), "consumer manifest hash must match SKILL.md");
-  assert(consumerManifest.includes("license_text: CC-BY-4.0"), "consumer manifest must disclose the skill text license");
-  assert(consumerManifest.includes("license_code_examples: MIT"), "consumer manifest must disclose the embedded-code license");
+  assert(/^license: MIT-0$/m.test(consumerManifest), "ClawHub artifact must disclose its accepted MIT-0 grant");
+  assert(/^license_text: MIT-0$/m.test(consumerManifest), "consumer text is distributed under MIT-0");
+  assert(/^license_code_examples: MIT-0$/m.test(consumerManifest), "consumer examples are distributed under MIT-0");
+  assert(/^  license_text: CC-BY-4.0$/m.test(consumerManifest), "origin must preserve the canonical text license");
+  assert(/^  license_code_examples: MIT$/m.test(consumerManifest), "origin must preserve the canonical code license");
   assert(!consumerManifest.includes("prepared-not-published"), "consumer manifest must not embed transient publication status");
-
-  const skillCard = fs.readFileSync(path.join(outputDir, "skill-card.md"), "utf8");
-  assert(skillCard.includes(`${packageVersion} (source: repository release metadata)`), "skill card version must match package.json");
-  assert(!skillCard.includes("MIT-0"), "skill card must not claim a license the repository does not grant");
-  assert(!skillCard.includes("{{REGISTRY_VERSION}}"), "built skill card must not contain a version placeholder");
 });
 
 test("adopter revalidation workflow covers every registered service", () => {
@@ -350,8 +456,16 @@ test("adopter revalidation workflow covers every registered service", () => {
   }
   assert(workflow.includes("schedule:"), "adopter revalidation must run on a schedule");
   assert(workflow.includes("workflow_dispatch:"), "adopter revalidation must support manual runs");
-  assert(workflow.includes("actions/upload-artifact@v4"), "adopter revalidation must retain JSON evidence");
+  assert(/uses: actions\/upload-artifact@[a-f0-9]{40}\b/.test(workflow), "adopter revalidation must retain JSON evidence through a pinned action");
   assert(workflow.includes("timeout-minutes:"), "live adopter checks must have a bounded job timeout");
+  for (const file of [".github/workflows/test.yml", ".github/workflows/adopter-revalidation.yml"]) {
+    const content = readRepoFile(file);
+    const uses = [...content.matchAll(/uses: (\S+)/g)].map((match) => match[1]);
+    assert(uses.length > 0, `${file} must declare its actions`);
+    assert(uses.every((ref) => /^[\w-]+\/[\w-]+@[a-f0-9]{40}$/.test(ref)), `${file} actions must use immutable SHAs`);
+    assert(/^permissions:\n  contents: read\n/m.test(content), `${file} must default to read-only contents permission`);
+    assert(content.includes("persist-credentials: false"), `${file} must not persist checkout credentials`);
+  }
 });
 
 test("public docs disclose the current unit test count", () => {
