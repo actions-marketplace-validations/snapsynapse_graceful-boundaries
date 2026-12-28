@@ -8,16 +8,16 @@ bundle: graceful-boundaries
 home: https://github.com/snapsynapse/graceful-boundaries
 canonical_url: https://gracefulboundaries.dev/
 spec_url: https://gracefulboundaries.dev/spec.md
-spec_version: 1.5.6
+spec_version: 1.5.9
 license_code: MIT
 license_spec: CC-BY-4.0
 manifest_version: 2
-date: 2026-09-23
+date: 2026-12-21
 
 skills:
   - name: graceful-boundaries-audit
     file: SKILL.md
-    sha256: 5092d2ab4ba0546854104b5503d5f6c064782296e65657961a164ce38060fab4
+    sha256: b7d7f7031d133712a112645bccc8896ea237f809ddc3cee166b44cf6d630b5c2
     role: audit
     description: |
       Assess any API or website's Graceful Boundaries conformance level
@@ -25,7 +25,7 @@ skills:
 
   - name: graceful-boundaries-builder
     file: SKILL-builder.md
-    sha256: 922cee848c842093c02483b3ac521bb1b39bb5a2b461654d9f1b9ca8e73d0413
+    sha256: 91b367b7fae78b1e502a1dc0aebf9f1307f56d41c715f07f59f29f3b492fecfc
     role: builder
     description: |
       Implement Graceful Boundaries in an existing API or service. Adds
@@ -42,7 +42,7 @@ assistant_guide:
   served_at:
     - https://gracefulboundaries.dev/assistant-guide.txt
     - https://gracefulboundaries.dev/.well-known/assistant-guide.txt
-  guidecheck_version: "0.3.0"
+  guidecheck_version: "2.0.0"
 
 related_standards:
   - hardguard25

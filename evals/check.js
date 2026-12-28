@@ -1,9 +1,10 @@
 #!/usr/bin/env node
+"use strict";
 
 /**
  * Graceful Boundaries conformance checker.
  *
- * Tests a live service against the three conformance levels:
+ * Tests a live service against the conformance levels:
  *   N/A:     Not Applicable — no agentic interaction surface
  *   Level 0: Non-Conformant — limits exist but are not described
  *   Level 1: Structured Refusal — all non-success responses include core fields; 429s include limit fields
@@ -90,7 +91,48 @@ function validateBaseUrl(raw) {
   if (!parsed.hostname) {
     return { ok: false, error: `URL "${raw}" has no hostname. ${hint}` };
   }
+  // The base URL is echoed in logs and in the report, and endpoint paths are
+  // appended to it as text. Credentials would be published; a query string
+  // or fragment would swallow every appended path.
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      error: `The URL must not contain a username or password (host ${parsed.host}). Remove them and rerun.`,
+    };
+  }
+  if (parsed.search || parsed.hash || /[?#]/.test(raw)) {
+    return { ok: false, error: `URL "${raw}" must not contain a query string or fragment. ${hint}` };
+  }
   return { ok: true, url: raw.replace(/\/$/, "") };
+}
+
+/**
+ * The https form of a plain-http base URL on the default port, or null.
+ * Used to accept the one cross-origin redirect that cannot move a request
+ * to another host: the same hostname upgrading itself to https.
+ */
+function httpsUpgradeOf(baseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" || parsed.port !== "") return null;
+  parsed.protocol = "https:";
+  if (parsed.protocol !== "https:" || parsed.port !== "") return null;
+  return parsed.href.replace(/\/$/, "");
+}
+
+/**
+ * True when every discovery request was redirected to the https origin of
+ * the same hostname (default ports on both sides).
+ */
+function isHttpsUpgradeRedirect(baseUrl, limitsResults) {
+  const upgraded = httpsUpgradeOf(baseUrl);
+  if (!upgraded || !isRedirectedAway(limitsResults)) return false;
+  const upgradedOrigin = new URL(upgraded).origin;
+  return limitsResults.every((r) => r.redirectedTo === upgradedOrigin);
 }
 
 /**
@@ -106,25 +148,263 @@ function isUnreachable(limitsResults) {
   );
 }
 
+/**
+ * True when every discovery request was answered with a redirect to another
+ * origin. The checker does not follow those, so the service at the given URL
+ * was not assessed and must not be reported as Level 0.
+ */
+function isRedirectedAway(limitsResults) {
+  return (
+    Array.isArray(limitsResults) &&
+    limitsResults.length > 0 &&
+    limitsResults.every((r) => typeof r.redirectedTo === "string")
+  );
+}
+
+// ─── Network boundary ────────────────────────────────────────────
+//
+// The service being checked is untrusted. Everything it returns (redirects,
+// bodies, the endpoints it declares) is data, and none of it may move a
+// request off the origin the user asked for, hold the process open, or
+// exhaust memory.
+
+const REQUEST_TIMEOUT_MS = 15000;
+const RUN_BUDGET_MS = 120000;
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_REDIRECTS = 5;
+const MAX_PROBED_ENDPOINTS = 10;
+const MAX_DISPLAY_LENGTH = 2000;
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+const PROBEABLE_METHODS = ["GET", "HEAD"];
+
+let runDeadline = Infinity;
+
+/**
+ * A request failure with a fixed, checker-authored message. Messages never
+ * include response bytes, so a report cannot echo content from a host the
+ * target steered the checker toward.
+ */
+class CheckerRequestError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.name = "CheckerRequestError";
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}
+
+function isAbortError(error) {
+  return Boolean(error) && (error.name === "TimeoutError" || error.name === "AbortError");
+}
+
+function timeoutError() {
+  return new CheckerRequestError("timeout", `Request timed out (limit ${REQUEST_TIMEOUT_MS / 1000} seconds per request)`);
+}
+
+async function discardBody(response) {
+  try {
+    if (response && response.body) await response.body.cancel();
+  } catch {
+    // Nothing to release.
+  }
+}
+
+/**
+ * Fetch a URL without ever leaving `origin`.
+ *
+ * Redirects are handled by hand: a same-origin redirect is followed (up to
+ * MAX_REDIRECTS), a cross-origin one is refused and reported. Following
+ * redirects automatically would let the target point the checker at any
+ * address its host can reach, including loopback and private ranges.
+ *
+ * One timeout covers the whole call, redirects and body included; the caller
+ * must read the body before the signal fires.
+ */
+async function fetchSameOrigin(url, { accept = "application/json", origin, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  let current;
+  try {
+    current = new URL(url);
+  } catch {
+    throw new CheckerRequestError("invalid-url", "Request URL is not valid");
+  }
+  const expectedOrigin = origin || current.origin;
+
+  const remaining = runDeadline - Date.now();
+  if (remaining <= 0) {
+    throw new CheckerRequestError("time-budget", `Checker time budget of ${RUN_BUDGET_MS / 1000} seconds exhausted`);
+  }
+  // timeoutMs can only shorten the limit; tests use it to avoid real waits.
+  const signal = AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, timeoutMs, remaining)));
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    if (current.origin !== expectedOrigin) {
+      throw new CheckerRequestError("off-origin", "Request URL is not on the checked origin; not requested");
+    }
+
+    let response;
+    try {
+      response = await fetch(current.href, { headers: { Accept: accept }, redirect: "manual", signal });
+    } catch (error) {
+      if (isAbortError(error)) throw timeoutError();
+      throw error;
+    }
+
+    if (!REDIRECT_STATUSES.includes(response.status)) return response;
+
+    const location = response.headers.get("location");
+    if (!location) return response;
+    await discardBody(response);
+
+    let next;
+    try {
+      next = new URL(location, current);
+    } catch {
+      throw new CheckerRequestError("invalid-redirect", "Redirect has an invalid Location", { status: response.status });
+    }
+    if (next.origin !== expectedOrigin) {
+      throw new CheckerRequestError(
+        "cross-origin-redirect",
+        `Redirects to a different origin (${next.origin}); not followed`,
+        { status: response.status, redirectedTo: next.origin }
+      );
+    }
+    current = next;
+  }
+
+  throw new CheckerRequestError("too-many-redirects", `More than ${MAX_REDIRECTS} redirects`);
+}
+
+/** Read a response body as text, refusing anything over `maxBytes`. */
+async function readBodyCapped(response, maxBytes = MAX_BODY_BYTES) {
+  const tooLarge = () =>
+    new CheckerRequestError("too-large", `Response body exceeds ${maxBytes} bytes`, { status: response.status });
+
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await discardBody(response);
+    throw tooLarge();
+  }
+  if (!response.body) return "";
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (isAbortError(error)) throw timeoutError();
+    throw error;
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function parseJsonBody(text, status) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    // V8's message quotes the start of the input. Do not pass it on.
+    throw new CheckerRequestError("invalid-json", "Response body is not valid JSON", { status });
+  }
+}
+
+function describeRequestError(error) {
+  if (error instanceof CheckerRequestError) return error.message;
+  return error && typeof error.message === "string" ? error.message : "Request failed";
+}
+
+function isProbeableMethod(method) {
+  return typeof method === "string" && PROBEABLE_METHODS.includes(method.trim().toUpperCase());
+}
+
+/**
+ * Build the probe URL for an endpoint a limits document declares, or return
+ * null when the endpoint is not a plain path on the checked origin.
+ *
+ * `${baseUrl}${endpoint}` alone is not safe: "@other.example/x" turns the
+ * base host into userinfo, and ".other.example/x" extends the hostname.
+ */
+function resolveProbeUrl(baseUrl, endpoint) {
+  if (typeof endpoint !== "string" || !endpoint.startsWith("/") || endpoint.startsWith("//")) return null;
+  if (containsControlCharacters(endpoint) || /\\/.test(endpoint)) return null;
+  const candidate = `${baseUrl}${endpoint}`;
+  try {
+    if (new URL(candidate).origin !== new URL(baseUrl).origin) return null;
+  } catch {
+    return null;
+  }
+  return candidate;
+}
+
+// C0 and C1 controls, DEL, line and paragraph separators, and bidirectional
+// formatting characters. Printed raw, text from the target could rewrite the
+// terminal or start a line with a CI workflow command.
+const UNSAFE_DISPLAY_CHARS = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g;
+
+/** Make one line of output safe to print: visible escapes, bounded length. */
+function sanitizeForDisplay(value, maxLength = MAX_DISPLAY_LENGTH) {
+  let text;
+  try {
+    text = String(value);
+  } catch {
+    // Neither the unprintable value nor its conversion error belongs in output.
+    text = "[unprintable]";
+  }
+  const clipped = text.length > maxLength ? `${text.slice(0, maxLength)}... [truncated]` : text;
+  return clipped.replace(
+    UNSAFE_DISPLAY_CHARS,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
+// JSON.stringify escapes C0 controls but passes DEL, C1 controls (one of
+// which is a terminal escape introducer), line separators and bidirectional
+// formatting characters through as raw bytes. In its output they can only
+// occur inside strings, where the \uXXXX form is an equivalent JSON escape,
+// so a consumer parses exactly the same report.
+const UNSAFE_JSON_CHARS = /[\u007F-\u009F\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g;
+
+/** Serialize a report so that printing it cannot emit a raw control character. */
+function serializeReport(report) {
+  return JSON.stringify(report, null, 2).replace(
+    UNSAFE_JSON_CHARS,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
+/** Print an unexpected failure without passing raw control characters on. */
+function printFatal(error) {
+  const text = error && typeof error.stack === "string" ? error.stack : String(error);
+  for (const line of text.split("\n")) console.error(sanitizeForDisplay(line));
+}
+
 async function checkLimitsEndpoint(baseUrl, limitsPath) {
   const paths = limitsPath ? [limitsPath] : DEFAULT_LIMITS_PATHS;
   const results = [];
+  const origin = new URL(baseUrl).origin;
 
   for (const path of paths) {
     const url = `${baseUrl}${path}`;
     let status = 0;
     try {
-      const response = await fetch(url, {
-        headers: { Accept: "application/json" },
-      });
+      const response = await fetchSameOrigin(url, { accept: "application/json", origin });
       status = response.status;
 
       if (!response.ok) {
+        await discardBody(response);
         results.push({ path, status: response.status, found: false });
         continue;
       }
 
-      const body = await response.json();
+      const body = parseJsonBody(await readBodyCapped(response), status);
       const hasService = typeof body.service === "string" && body.service.length > 0;
       const hasDescription = typeof body.description === "string" && body.description.length > 0;
       const hasLimits = body.limits && typeof body.limits === "object" && !Array.isArray(body.limits);
@@ -133,6 +413,8 @@ async function checkLimitsEndpoint(baseUrl, limitsPath) {
 
       const wellFormed = limitEntries.every((entry) => {
         if (
+          !entry ||
+          typeof entry !== "object" ||
           typeof entry.endpoint !== "string" ||
           entry.endpoint.length === 0 ||
           typeof entry.method !== "string" ||
@@ -141,6 +423,8 @@ async function checkLimitsEndpoint(baseUrl, limitsPath) {
         ) return false;
         return entry.limits.every(
           (l) =>
+            l &&
+            typeof l === "object" &&
             typeof l.type === "string" &&
             typeof l.maxRequests === "number" &&
             typeof l.windowSeconds === "number" &&
@@ -148,8 +432,8 @@ async function checkLimitsEndpoint(baseUrl, limitsPath) {
         );
       });
 
-      const extensionCheck = checkExtensions(body.extensions, new URL(baseUrl).origin);
-      const bodyCheck = checkLimitsBody(body, new URL(baseUrl).origin);
+      const extensionCheck = checkExtensions(body.extensions, origin);
+      const bodyCheck = checkLimitsBody(body, origin);
       const cacheControl = response.headers.get("cache-control") || "";
       const isCacheable = /s-maxage=\d+/.test(cacheControl) || /max-age=\d+/.test(cacheControl);
 
@@ -169,7 +453,13 @@ async function checkLimitsEndpoint(baseUrl, limitsPath) {
         warnings: bodyCheck.warnings,
       });
     } catch (error) {
-      results.push({ path, status, found: false, error: error.message, networkError: status === 0 });
+      const refused = error instanceof CheckerRequestError;
+      if (refused && error.status) status = error.status;
+      // A request the checker itself declined to send is not a network failure.
+      const networkError = status === 0 && (!refused || error.code === "timeout" || error.code === "time-budget");
+      const result = { path, status, found: false, error: describeRequestError(error), networkError };
+      if (refused && error.redirectedTo) result.redirectedTo = error.redirectedTo;
+      results.push(result);
     }
   }
 
@@ -264,6 +554,29 @@ function checkDedupResponse(body) {
   };
 }
 
+/**
+ * Return every `<link ...>` tag in document order, each spanning from `<link`
+ * to the first following `>`, exactly as `html.match(/<link\b[^>]*>/gi)` would.
+ *
+ * That regex is quadratic on hostile input: on `"<link "` repeated with no
+ * closing `>`, every `<link` start scans to the end of the string before
+ * failing (about 2.4 s for 100 KB). Here each tag start is found once, and the
+ * scan stops at the first start with no `>` after it, since no later tag can
+ * close either. Total work is linear in the input length.
+ */
+function findLinkTags(html) {
+  const tags = [];
+  const start = /<link\b/gi;
+  let match;
+  while ((match = start.exec(html)) !== null) {
+    const end = html.indexOf(">", match.index + match[0].length);
+    if (end === -1) break;
+    tags.push(html.slice(match.index, end + 1));
+    start.lastIndex = end + 1;
+  }
+  return tags;
+}
+
 function checkHtmlRefusal(html) {
   if (!html || typeof html !== "string") {
     return {
@@ -289,12 +602,13 @@ function checkHtmlRefusal(html) {
   }
 
   // Check for <link rel="alternate" type="application/json" href="...">
-  const linkMatch = html.match(/<link\s+[^>]*rel=["']alternate["'][^>]*>/i);
+  // Match each <link> tag once, then test its attributes. A single regex with
+  // overlapping whitespace quantifiers backtracks polynomially on hostile HTML.
+  const linkTag = findLinkTags(html).find((tag) => /\srel=["']alternate["']/i.test(tag));
   let hasJsonAlternate = false;
   let jsonAlternateUrl = null;
 
-  if (linkMatch) {
-    const linkTag = linkMatch[0];
+  if (linkTag) {
     const typeMatch = linkTag.match(/type=["']([^"']+)["']/i);
     const hrefMatch = linkTag.match(/href=["']([^"']+)["']/i);
 
@@ -384,7 +698,9 @@ function containsInstructionLikeText(value) {
 function checkRefusalBody(body, origin) {
   const parsed = typeof body === "string" ? tryParseJson(body) : body;
 
-  if (!parsed) {
+  // A refusal body must be a JSON object. Numbers, strings, arrays, and null
+  // parse as JSON but cannot carry the required fields.
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return {
       isJson: false,
       hasRequiredFields: false,
@@ -454,12 +770,14 @@ function checkRefusalBody(body, origin) {
 
   // Quality checks
   const whyIsNotRestated =
-    parsed.why &&
-    parsed.error &&
+    typeof parsed.why === "string" &&
+    typeof parsed.error === "string" &&
+    parsed.why.length > 0 &&
+    parsed.error.length > 0 &&
     !parsed.why.toLowerCase().includes(parsed.error.toLowerCase().replace(/_/g, " "));
 
   const detailIncludesTime =
-    parsed.detail && /\d+\s*(second|minute|hour)/i.test(parsed.detail);
+    typeof parsed.detail === "string" && /(?<!\d)\d+\s*(?:second|minute|hour)/i.test(parsed.detail);
 
   const retryIsNumber =
     typeof parsed.retryAfterSeconds === "number" && parsed.retryAfterSeconds >= 0;
@@ -754,6 +1072,10 @@ function checkLimitsBody(body, origin) {
   const entryErrors = [];
 
   for (const [key, entry] of limitEntries) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      entryErrors.push(`${key}: limit entry must be an object`);
+      continue;
+    }
     if (!entry.endpoint || typeof entry.endpoint !== "string") {
       entryErrors.push(`${key}: missing or invalid 'endpoint'`);
     }
@@ -766,6 +1088,10 @@ function checkLimitsBody(body, origin) {
     }
     for (let i = 0; i < entry.limits.length; i++) {
       const limit = entry.limits[i];
+      if (!limit || typeof limit !== "object" || Array.isArray(limit)) {
+        entryErrors.push(`${key}.limits[${i}]: limit must be an object`);
+        continue;
+      }
       const missing = REQUIRED_LIMIT_ENTRY_FIELDS.filter((f) => {
         if (f === "maxRequests" || f === "windowSeconds") return typeof limit[f] !== "number";
         return typeof limit[f] !== "string" || limit[f].length === 0;
@@ -906,14 +1232,74 @@ function checkProactiveHeaders(headers) {
   };
 }
 
+function isTagNameEnd(char) {
+  return char === "" || char === ">" || char === "/" || /\s/.test(char);
+}
+
+// Remove <tag ...>...</tag ...> elements in one linear pass over lowercased
+// text. An element with no closing tag consumes the rest of the input, as an
+// HTML parser treats an unterminated script or style element.
+function stripElements(lowered, tag) {
+  const open = `<${tag}`;
+  const close = `</${tag}`;
+  let out = "";
+  let pos = 0;
+  while (pos < lowered.length) {
+    const start = lowered.indexOf(open, pos);
+    if (start === -1) {
+      out += lowered.slice(pos);
+      break;
+    }
+    if (!isTagNameEnd(lowered.charAt(start + open.length))) {
+      out += lowered.slice(pos, start + open.length);
+      pos = start + open.length;
+      continue;
+    }
+    out += lowered.slice(pos, start) + " ";
+    let search = start + open.length;
+    let end = lowered.length;
+    for (;;) {
+      const closeStart = lowered.indexOf(close, search);
+      if (closeStart === -1) break;
+      if (isTagNameEnd(lowered.charAt(closeStart + close.length))) {
+        const gt = lowered.indexOf(">", closeStart + close.length);
+        end = gt === -1 ? lowered.length : gt + 1;
+        break;
+      }
+      search = closeStart + close.length;
+    }
+    pos = end;
+  }
+  return out;
+}
+
+// Replace every <...> tag with a space in one linear pass. Text after an
+// unclosed "<" is kept, matching the previous /<[^>]+>/ behavior.
+function stripTags(text) {
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const lt = text.indexOf("<", pos);
+    if (lt === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const gt = text.indexOf(">", lt + 1);
+    if (gt === -1) {
+      out += text.slice(lt);
+      break;
+    }
+    out += text.slice(pos, lt) + " ";
+    pos = gt + 1;
+  }
+  return out;
+}
+
 function normalizeCoreText(text) {
   if (typeof text !== "string") return "";
-  return text
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&[a-z0-9#]+;/gi, " ")
-    .toLowerCase()
+  const lowered = text.toLowerCase();
+  return stripTags(stripElements(stripElements(lowered, "script"), "style"))
+    .replace(/&[a-z0-9#]+;/g, " ")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
@@ -949,10 +1335,11 @@ function checkContentContainment(html, alternate, threshold = 0.6) {
 }
 
 async function checkContentCloaking(baseUrl) {
-  const response = await fetch(baseUrl, { headers: { Accept: "text/html" } });
-  const html = await response.text();
-  const alternateResponse = await fetch(baseUrl, { headers: { Accept: "text/markdown" } });
-  const alternate = await alternateResponse.text();
+  const origin = new URL(baseUrl).origin;
+  const response = await fetchSameOrigin(baseUrl, { accept: "text/html", origin });
+  const html = await readBodyCapped(response);
+  const alternateResponse = await fetchSameOrigin(baseUrl, { accept: "text/markdown", origin });
+  const alternate = await readBodyCapped(alternateResponse);
   return {
     htmlStatus: response.status,
     alternateStatus: alternateResponse.status,
@@ -1108,18 +1495,24 @@ function deriveNextStep(report) {
 async function main({ command = "node evals/check.js" } = {}) {
   const options = parseArgs(process.argv);
 
+  // Every human-readable line goes through these two sinks, so text taken
+  // from the target cannot reach the terminal or the CI log unescaped. JSON
+  // output goes through serializeReport for the same reason.
+  const out = (line = "") => console.log(sanitizeForDisplay(line));
+  const progress = (line = "") => console.error(sanitizeForDisplay(line));
+
   if (options.errors.length > 0) {
-    for (const error of options.errors) console.error(error);
+    for (const error of options.errors) progress(error);
     process.exit(1);
   }
 
   if (!options.baseUrl) {
-    console.error(`Usage: ${command} <base-url> [--limits-path /path] [--json] [--check-cloaking] [--min-level N]`);
-    console.error("");
-    console.error("Examples:");
-    console.error(`  ${command} https://siteline.to`);
-    console.error(`  ${command} https://your-api.com --limits-path /.well-known/limits --json`);
-    console.error(`  ${command} https://your-api.com --min-level 2`);
+    progress(`Usage: ${command} <base-url> [--limits-path /path] [--json] [--check-cloaking] [--min-level N]`);
+    progress("");
+    progress("Examples:");
+    progress(`  ${command} https://your-api.com`);
+    progress(`  ${command} https://your-api.com --limits-path /.well-known/limits --json`);
+    progress(`  ${command} https://your-api.com --min-level 2`);
     process.exit(1);
   }
 
@@ -1133,9 +1526,26 @@ async function main({ command = "node evals/check.js" } = {}) {
     notes: [],
   };
 
+  runDeadline = Date.now() + RUN_BUDGET_MS;
+
   // Check limits discovery endpoint
-  console.error(`Checking limits discovery at ${options.baseUrl}...`);
-  const limitsResults = await checkLimitsEndpoint(options.baseUrl, options.limitsPath);
+  progress(`Checking limits discovery at ${options.baseUrl}...`);
+  let limitsResults = await checkLimitsEndpoint(options.baseUrl, options.limitsPath);
+
+  // A plain-http URL whose host redirects to its own https origin is the one
+  // cross-origin redirect that is safe to act on: same hostname, default
+  // ports. Check the https origin instead, and say so.
+  if (isHttpsUpgradeRedirect(options.baseUrl, limitsResults)) {
+    const requested = options.baseUrl;
+    options.baseUrl = httpsUpgradeOf(requested);
+    report.target = options.baseUrl;
+    report.upgradedFrom = requested;
+    report.notes.push(`${requested} redirects to https on the same host. Checked ${options.baseUrl} instead.`);
+    progress(`  Redirects to https on the same host. Checking ${options.baseUrl} instead...`);
+    limitsResults = await checkLimitsEndpoint(options.baseUrl, options.limitsPath);
+  }
+
+  const origin = new URL(options.baseUrl).origin;
   report.limitsDiscovery = limitsResults;
 
   if (isUnreachable(limitsResults)) {
@@ -1148,25 +1558,51 @@ async function main({ command = "node evals/check.js" } = {}) {
       "Check the URL and network access, then rerun."
     );
     if (options.json) {
-      console.log(JSON.stringify(report, null, 2));
+      console.log(serializeReport(report));
     } else {
-      console.error(`  Could not reach ${options.baseUrl} (${reason}).`);
-      console.log("");
-      console.log(`Graceful Boundaries conformance check: ${options.baseUrl}`);
-      console.log("=".repeat(60));
-      console.log("");
-      console.log("Service unreachable: no conformance level assigned.");
-      console.log(`  ${reason}`);
-      console.log("");
-      console.log("Check the URL and network access, then rerun.");
+      progress(`  Could not reach ${options.baseUrl} (${reason}).`);
+      out("");
+      out(`Graceful Boundaries conformance check: ${options.baseUrl}`);
+      out("=".repeat(60));
+      out("");
+      out("Service unreachable: no conformance level assigned.");
+      out(`  ${reason}`);
+      out("");
+      out("Check the URL and network access, then rerun.");
     }
     process.exit(3);
   }
   report.reachable = true;
 
+  if (isRedirectedAway(limitsResults)) {
+    const redirectedTo = limitsResults[0].redirectedTo;
+    report.redirectedTo = redirectedTo;
+    report.conformanceLevel = null;
+    report.nextStep = null;
+    report.notes.push(
+      `${options.baseUrl} redirects to a different origin (${redirectedTo}). ` +
+      "Cross-origin redirects are not followed. No conformance level assigned. " +
+      `Rerun against ${redirectedTo}.`
+    );
+    if (options.json) {
+      console.log(serializeReport(report));
+    } else {
+      progress(`  Redirects to a different origin (${redirectedTo}); not followed.`);
+      out("");
+      out(`Graceful Boundaries conformance check: ${options.baseUrl}`);
+      out("=".repeat(60));
+      out("");
+      out("Service redirects to another origin: no conformance level assigned.");
+      out(`  ${redirectedTo}`);
+      out("");
+      out(`Cross-origin redirects are not followed. Rerun against ${redirectedTo}.`);
+    }
+    process.exit(3);
+  }
+
   const foundLimits = limitsResults.find((r) => r.found);
   if (foundLimits) {
-    console.error(`  Found at ${foundLimits.path} (${foundLimits.limitCount} endpoint(s) documented)`);
+    progress(`  Found at ${foundLimits.path} (${foundLimits.limitCount} endpoint(s) documented)`);
     if (!foundLimits.wellFormed) {
       report.notes.push("Limits endpoint exists but entries are not well-formed per spec.");
     }
@@ -1177,7 +1613,7 @@ async function main({ command = "node evals/check.js" } = {}) {
       report.notes.push(`Limits endpoint warnings: ${foundLimits.warnings.join("; ")}`);
     }
   } else {
-    console.error("  No limits discovery endpoint found.");
+    progress("  No limits discovery endpoint found.");
     report.notes.push("No limits discovery endpoint found at standard paths.");
   }
 
@@ -1209,10 +1645,13 @@ async function main({ command = "node evals/check.js" } = {}) {
       // Check proactive headers (Level 4) by hitting documented endpoints
       const limitsUrl = `${options.baseUrl}${foundLimits.path}`;
       try {
-        const limitsResponse = await fetch(limitsUrl, { headers: { Accept: "application/json" } });
-        const limitsBody = await limitsResponse.json();
-        const endpoints = limitsBody.limits ? Object.values(limitsBody.limits) : [];
-        const safeEndpoints = endpoints.filter((e) => e.endpoint && e.method !== "POST" && e.method !== "DELETE");
+        const limitsResponse = await fetchSameOrigin(limitsUrl, { accept: "application/json", origin });
+        const limitsBody = parseJsonBody(await readBodyCapped(limitsResponse), limitsResponse.status);
+        const endpoints = limitsBody && limitsBody.limits && typeof limitsBody.limits === "object" ? Object.values(limitsBody.limits) : [];
+        // Probes are GET requests, so only endpoints declared GET or HEAD qualify.
+        const safeEndpoints = endpoints.filter(
+          (e) => e && typeof e === "object" && typeof e.endpoint === "string" && e.endpoint && isProbeableMethod(e.method)
+        );
 
         // Try to get a successful response from documented endpoints to check proactive headers.
         // Many endpoints need parameters, so try common safe probe values if bare requests fail.
@@ -1220,25 +1659,41 @@ async function main({ command = "node evals/check.js" } = {}) {
 
         let proactiveConfirmed = false;
         const skipped = [];
+        let probed = 0;
+        let overBudget = 0;
 
         for (const ep of safeEndpoints) {
           if (proactiveConfirmed) break;
+          // The endpoint string comes from the target. Probe it only when it is
+          // a plain path that stays on the checked origin.
+          const probeBase = resolveProbeUrl(options.baseUrl, ep.endpoint);
+          if (!probeBase) {
+            skipped.push(`${ep.endpoint} (not a same-origin path)`);
+            continue;
+          }
           // Skip path-parameterized endpoints (e.g. /results/:id) — we can't guess the value
           if (ep.endpoint.includes(":")) {
             skipped.push(`${ep.endpoint} (path parameter)`);
             continue;
           }
+          // The target also decides how many endpoints it lists. Bound the work.
+          if (probed >= MAX_PROBED_ENDPOINTS) {
+            overBudget++;
+            continue;
+          }
+          probed++;
 
-          const attempts = [`${options.baseUrl}${ep.endpoint}`];
+          const attempts = [probeBase];
           for (const probe of PROBE_PARAMS) {
-            attempts.push(`${options.baseUrl}${ep.endpoint}${probe}`);
+            attempts.push(`${probeBase}${probe}`);
           }
 
           for (const testUrl of attempts) {
             const display = testUrl.replace(options.baseUrl, "");
-            console.error(`  Checking proactive headers on ${display}...`);
+            progress(`  Checking proactive headers on ${display}...`);
             try {
-              const testResponse = await fetch(testUrl, { headers: { Accept: "application/json" } });
+              const testResponse = await fetchSameOrigin(testUrl, { accept: "application/json", origin });
+              await discardBody(testResponse);
               if (!testResponse.ok) continue;
 
               const headers = {};
@@ -1263,6 +1718,10 @@ async function main({ command = "node evals/check.js" } = {}) {
           }
         }
 
+        if (!proactiveConfirmed && overBudget > 0) {
+          skipped.push(`${overBudget} more endpoint(s) beyond the ${MAX_PROBED_ENDPOINTS}-endpoint probe limit`);
+        }
+
         if (!proactiveConfirmed) {
           let msg = "Proactive headers (Level 4) not found on any successful endpoint response.";
           if (skipped.length > 0) {
@@ -1271,7 +1730,7 @@ async function main({ command = "node evals/check.js" } = {}) {
           report.notes.push(msg);
         }
       } catch (error) {
-        report.notes.push(`Could not re-fetch limits body for proactive header check: ${error.message}`);
+        report.notes.push(`Could not re-fetch limits body for proactive header check: ${describeRequestError(error)}`);
       }
     } else if (foundLimits) {
       report.notes.push("Limits endpoint found but not well-formed. Level 2 not confirmed.");
@@ -1280,7 +1739,7 @@ async function main({ command = "node evals/check.js" } = {}) {
 
   if (options.checkCloaking) {
     try {
-      console.error("Checking content variant containment...");
+      progress("Checking content variant containment...");
       report.contentCloaking = await checkContentCloaking(options.baseUrl);
       if (report.contentCloaking.likelyCloaking) {
         report.notes.push(
@@ -1292,69 +1751,69 @@ async function main({ command = "node evals/check.js" } = {}) {
         );
       }
     } catch (error) {
-      report.notes.push(`Could not run content cloaking check: ${error.message}`);
+      report.notes.push(`Could not run content cloaking check: ${describeRequestError(error)}`);
     }
   }
 
   report.nextStep = deriveNextStep(report);
 
   if (options.json) {
-    console.log(JSON.stringify(report, null, 2));
+    console.log(serializeReport(report));
   } else {
-    console.log("");
-    console.log(`Graceful Boundaries conformance check: ${options.baseUrl}`);
-    console.log("=".repeat(60));
-    console.log("");
+    out("");
+    out(`Graceful Boundaries conformance check: ${options.baseUrl}`);
+    out("=".repeat(60));
+    out("");
 
-    console.log("Limits Discovery:");
+    out("Limits Discovery:");
     for (const r of limitsResults) {
       if (r.found) {
-        console.log(`  ${r.path}: FOUND (${r.limitCount} endpoints, well-formed: ${r.wellFormed}, cacheable: ${r.isCacheable})`);
+        out(`  ${r.path}: FOUND (${r.limitCount} endpoints, well-formed: ${r.wellFormed}, cacheable: ${r.isCacheable})`);
       } else {
         const reason = r.error
           ? `${r.status ? `HTTP ${r.status}, ` : ""}${r.error}`
           : r.status;
-        console.log(`  ${r.path}: NOT FOUND (${reason})`);
+        out(`  ${r.path}: NOT FOUND (${reason})`);
       }
     }
 
-    console.log("");
+    out("");
     const levelDisplay = report.conformanceLevel === "not-applicable"
       ? "N/A (Not Applicable)"
       : `Level ${report.conformanceLevel}`;
-    console.log(`Confirmed conformance level: ${levelDisplay}`);
-    console.log("");
+    out(`Confirmed conformance level: ${levelDisplay}`);
+    out("");
 
     if (report.notes.length > 0) {
-      console.log("Notes:");
-      report.notes.forEach((n) => console.log(`  - ${n}`));
+      out("Notes:");
+      report.notes.forEach((n) => out(`  - ${n}`));
     }
 
-    console.log("");
+    out("");
     if (report.nextStep) {
       const step = report.nextStep;
-      console.log("Next step:");
-      console.log(`  ${step.summary}`);
-      console.log(`  That reaches Level ${step.nextLevel}.`);
+      out("Next step:");
+      out(`  ${step.summary}`);
+      out(`  That reaches Level ${step.nextLevel}.`);
       if (!step.verifiable) {
-        console.log("  This checker cannot confirm that level passively; it requires a live refusal.");
+        out("  This checker cannot confirm that level passively; it requires a live refusal.");
       }
-      console.log("");
-      console.log(`  Guide:   ${step.guideUrl}`);
-      console.log(`  Example: ${step.example}`);
-      console.log("");
-      step.snippet.split("\n").forEach((line) => console.log(`    ${line}`));
+      out("");
+      out(`  Guide:   ${step.guideUrl}`);
+      out(`  Example: ${step.example}`);
+      out("");
+      step.snippet.split("\n").forEach((line) => out(`    ${line}`));
     } else if (report.conformanceLevel === 4) {
-      console.log("Next step: none. Level 4 is the highest conformance level.");
+      out("Next step: none. Level 4 is the highest conformance level.");
     } else {
-      console.log("Next step: none. The not-applicable declaration is consistent.");
+      out("Next step: none. The not-applicable declaration is consistent.");
     }
   }
 
   if (options.minLevel !== null) {
     const confirmed = report.conformanceLevel === "not-applicable" ? 0 : report.conformanceLevel;
     if (confirmed < options.minLevel) {
-      console.error(
+      progress(
         `Confirmed level ${report.conformanceLevel} is below required minimum ${options.minLevel}. ` +
         "Note: Levels 1 and 3 require observing a live refusal (e.g. a 429) and cannot be confirmed passively."
       );
@@ -1371,6 +1830,7 @@ module.exports = {
   checkLimitsBody,
   checkProactiveHeaders,
   checkHtmlRefusal,
+  findLinkTags,
   checkDedupResponse,
   checkContentContainment,
   containsInstructionLikeText,
@@ -1383,6 +1843,20 @@ module.exports = {
   deriveNextStep,
   validateBaseUrl,
   isUnreachable,
+  isRedirectedAway,
+  httpsUpgradeOf,
+  isHttpsUpgradeRedirect,
+  fetchSameOrigin,
+  readBodyCapped,
+  resolveProbeUrl,
+  isProbeableMethod,
+  sanitizeForDisplay,
+  serializeReport,
+  printFatal,
+  CheckerRequestError,
+  MAX_BODY_BYTES,
+  MAX_PROBED_ENDPOINTS,
+  REQUEST_TIMEOUT_MS,
   REQUIRED_REFUSAL_FIELDS,
   REQUIRED_RESPONSE_FIELDS,
   CONSTRUCTIVE_FIELDS,
@@ -1395,7 +1869,7 @@ module.exports = {
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(error);
+    printFatal(error);
     process.exit(1);
   });
 }

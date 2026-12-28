@@ -6,12 +6,84 @@ This project follows [Semantic Versioning](https://semver.org/). The version num
 
 ## Unreleased
 
+## [1.5.9] - 2026-12-21
+
+This is the final planned patch. It preserves the conformance levels, required fields and dependency-free checker. Version 1.5.8 remains the first release with the request-origin protections.
+
+### Security and reliability
+
+- Added a fail-closed publisher signature check before the npm workflow reads release checksums or extracts the archive. The inline verifier pins the already recorded public signing key and does not require a new verifier in prior tag checkouts. Two regression tests exercise verification order and the signed 1.5.8 manifest with changed, missing and invalid inputs.
+- Clarified the public 1.5.8 upgrade guidance, the checker's network isolation limits and trusted-proxy configuration for the middleware examples.
+- Documented Inactive status and the 1.5.9 reference paths. Replaced scheduled adopter monitoring with a manual Siteline retirement check and retained six scheduled Siteline reports from November 9 through December 15.
+- Updated the builder skill to version 3 for the GuideCheck CLI invocation. The specification describes Siteline as historical. Normative requirements are unchanged.
+- Fixed an exception in the exported `sanitizeForDisplay` helper when a value cannot be converted to text. The checker uses a fixed placeholder and keeps the existing escaping and length limits. Extended the display regression test and updated the checker pin in guide 2.0.7.
+- Enabled strict mode in the checker and CLI. Guide 2.0.9 pins the checker and package metadata for 1.5.9. CI treats Node deprecations as errors.
+- Added offline coverage of passive Level 4, content variants, the retired service, reporting links and strict mode. The Node suite now has 342 tests. Three separate Python checks exercise the FastAPI example.
+- Clarified how to report problems, contribute code under MIT and contribute prose under CC BY 4.0.
+
+## [1.5.8] - 2026-12-03
+
+### Security
+- The checker no longer lets the service it checks steer its requests. It used to follow redirects to any host and build probe URLs by joining the base URL to each declared `endpoint` unchecked, so a limits document could send requests to loopback or private addresses (`"endpoint": "@internal.example/..."` changes the request host) and a non-JSON body there was partly echoed in the report. The checker now follows only same-origin redirects, probes only endpoints that are plain same-origin paths declared `GET` or `HEAD`, and reports parse failures with a fixed message. A URL whose discovery paths all redirect to another origin gets no level and exit code 3, with the origin to rerun against. The one exception is a plain-http URL whose host redirects to its own https origin on default ports: the checker checks the https origin instead and records the requested URL as `upgradedFrom` in the report.
+- Checker requests are bounded: 15 seconds per request, 120 seconds per run, 1 MB per response body, and 10 probed endpoints. Before this a slow or oversized response, or a limits document listing thousands of endpoints, could hold a CI job open.
+- Human-readable checker output escapes control and bidirectional formatting characters and truncates long lines. Limit keys and endpoint strings from the checked service were printed raw, which allowed terminal escape sequences and, in GitHub Actions, forged workflow commands such as `::error::`. `--json` output now escapes DEL, C1 controls, line separators, and bidirectional formatting characters as `\uXXXX`. `JSON.stringify` escapes only C0 controls and passed the rest through raw, including the single-byte terminal escape introducer U+009B. The parsed report is unchanged. Unexpected errors are printed through the same escaping.
+- `publish.yml` rejects release tarballs with entries outside `package/`, with empty, `.` or `..` path segments, with duplicate entries, or with links. npm strips the first path component of every entry whatever its name, so a tarball carrying `other/evals/check.js` beside the genuine `package/` tree passed the byte comparison against the tag and still installed the other file. The checks live in `scripts/verify-release-tarball.sh`, which also rejects entry names that are not printable ASCII or contain a backslash. `npm test` runs the script against twelve crafted tarballs and a real `npm pack` tarball, so the logic runs under GNU tar in CI and bsdtar on macOS before any release depends on it.
+- The checker refuses base URLs that contain a username or password, a query string, or a fragment. Credentials were echoed in logs and in the report's `target` field, and a query string swallowed every path the checker appended. The refusal does not repeat the credentials.
+- The Hono middleware example no longer takes caller identity from a header the caller controls. It used `CF-Connecting-IP`, then the first `X-Forwarded-For` entry, so off Cloudflare a client could send a new value on each request and never reach the limit. `gracefulBoundaries()` now requires `clientAddress` (the connection's address) or `trustProxy` (`"cloudflare"`, or the number of trusted reverse proxies, which selects that entry from the right of `X-Forwarded-For`) and throws without one. This changes the example's configuration.
+- All four middleware examples bound their counter store and enforce every published rule. Counters were never removed, so each new caller address grew the map without limit; expired counters are now swept once a minute and at most `maxTrackedKeys` (default 10,000) are kept, oldest dropped first. Only the first rule in a limit's `limits` array was enforced while the limits endpoint published all of them; every rule is now counted, and a refusal describes the rule with the longest wait. The FastAPI example also takes a lock around its counter update. The Workers usage example no longer repeats the requested path in a refusal's `detail`.
+- `action.yml` locates the checker through `$GITHUB_ACTION_PATH` instead of interpolating `${{ github.action_path }}` into the script, CodeQL also analyzes the `actions` language, and the README shows a full-commit-SHA pin as the first way to use the Action, with the moving `@v1` tag as the convenience form.
+- 40 tests cover these (335 tests). `evals/test-security.js` runs the checker against a stubbed `fetch`, fuzzes the output escaping and probe-URL rules as properties, asserts request and body timeouts fire, and repeats the redirect case over real loopback sockets (skipped, visibly, where listening on a port is not permitted; never in CI). A static guard fails if the checker gains a print or `fetch` call outside the guarded functions. `evals/test-middleware-examples.js` now exercises the Hono and Workers examples as well as Express: forged forwarding headers, the counter cap, and multi-rule enforcement. Release-surface tests run the tarball script and fail on any `${{ }}` expression inside a workflow or action `run` script. The unit test count now includes `testAsync` cases, and a test file that exits before printing its summary fails.
+
+### Fixed
+- Checker parsers no longer throw on malformed service responses found by fuzzing. `checkRefusalBody` threw on bodies that parse to a non-object (for example `1e309`, which becomes `Infinity`) and on non-string `why`, `error`, or `detail`. `checkLimitsBody` and discovery threw on `null` or non-object limit entries, so the CLI reported a present but malformed discovery endpoint as not found. These inputs are now reported as malformed.
+- `checkHtmlRefusal` no longer takes quadratic time on hostile HTML. Its `/<link\b[^>]*>/gi` scan rescanned to the end of the input from every unclosed `<link` start: 50 KB took about 600 ms, 100 KB about 2.4 s, and 200 KB about 10 s. A hostile service could stall the checker with one large 429 page. A linear scan (`findLinkTags`, exported) selects exactly the tags the regex did and handles 10 MB in a few milliseconds. The existing 50 KB fuzz budget had been running at about 60% of its limit and failed once in local testing. Two regression tests cover it (295 tests): a 200 KB scaling test, and a differential test against the former regex.
+
 ### Added
+- `.github/workflows/publish.yml` publishes to npm through trusted publishing (OIDC, with provenance) instead of a maintainer token. It runs when a GitHub Release is published, or on demand for an existing release tag, behind a maintainer-approved `npm` environment limited to `v*` tags. It publishes the release's own tarball only after the tarball matches the release `SHA256SUMS` and every file in it matches the tagged source.
+- A dependency-free, seeded fuzz harness in `evals/test-security.js` covering every checker function that parses untrusted input, with a per-case time budget and 50 KB repetition cases. `GB_FUZZ_SEED` and `GB_FUZZ_ITERATIONS` reproduce or extend a run. Three regression tests pin the crashes it found (290 tests).
+- Three release-surface tests (293 tests). The audit skill must not reference repository paths outside its ClawHub bundle, which would have caught the 1.5.7 scan warning. Every workflow, not only `test.yml` and adopter revalidation, must pin actions to commit SHAs, disable persisted checkout credentials, keep top-level permissions read-only, and request only its reviewed write scopes. `npm pack --dry-run` must produce exactly the declared package files, with npm's normalized `repository.url`.
+
+### Changed
+- Assistant guide 2.0.3 updates only the `run-live-checker` pin for the new `evals/check.js` bytes.
+- Assistant guide 2.0.4 updates only the `run-live-checker` pin for the linear `checkHtmlRefusal` scan. GuideCheck reference verifier 2.0.0 reports Level 3, 0 blocking findings, 0 warnings.
+- Assistant guide 2.0.5 updates only the `run-live-checker` pin for the checker's network, URL, and output hardening.
+- Assistant guide 2.0.6 updates the `run-unit-tests` pin for the release's `package.json` and declares `applies-to: graceful-boundaries 1.5.8`. GuideCheck reference verifier 2.0.0 reports Level 3.
+- `SECURITY-AUDIT.md` adds a section on risks to tools that evaluate services (T-1: the checker as a client of an untrusted service), outside the SC series and without new specification requirements.
+- The audit skill (`SKILL.md` version 6) no longer references files outside its audit-only ClawHub bundle. The optional checker runs as `npx graceful-boundaries check <url> --json` instead of `node evals/check.js`, and spec references link the hosted specification. ClawHub's 1.5.7 scan warned about the missing files. `MANIFEST.yaml` carries the new hash.
+
+### Notes
+- No normative specification changes. Conformance levels, required fields, and response classes are unchanged.
+- Checker behavior changes: a target whose discovery paths all redirect to another origin (for example a www host redirecting to its apex) now gets no level and exit code 3 instead of being followed; rerun against the origin the report names. A plain-http URL that redirects to its own https origin is checked on https and reported with `upgradedFrom`. Base URLs with a username, password, query string, or fragment are refused with exit code 1. At most 10 declared endpoints are probed per run.
+- Middleware example changes: the Hono example throws unless it is given `clientAddress` or `trustProxy`; anyone who copied it must add one. All four examples now enforce every rule in a limit and cap their counter store at `maxTrackedKeys` (default 10,000).
+- The GitHub Action's `@v1` tag moves to this release once it is published. Pin a full commit SHA from a verified release for immutable execution.
+
+## [1.5.7] - 2026-11-08
+
+### Added
+- `.github/dependabot.yml` for weekly GitHub Actions version updates, a CodeQL JavaScript/TypeScript workflow, and an OpenSSF Scorecard workflow that uploads SARIF to code scanning without publishing results or showing a badge. All actions are pinned to full commit SHAs.
+- A test that fails when the assistant guide's `exec-sha256` pins no longer match `package.json` or `evals/check.js` (277 tests).
 - `llms-full.txt`, generated by `npm run build:llms-full` from `spec.md`, `CONFORMANCE.md`, the implementation guide, the RFC 9457 profile, and the JSON Schemas, with a drift test. Linked from `llms.txt` and the landing page.
+- Retained weekly Siteline revalidation reports from 2026-10-12 through 2026-11-02 under `ops/adoption/siteline/`, recorded with hashes in `docs/adoption-evidence.md`, before their 30-day workflow artifacts expire.
 - RFC 9116 `/.well-known/security.txt` listing GitHub private vulnerability reporting (now enabled) and security@paice.work, with a test for required fields, expiry, and agreement with `SECURITY.md`.
 
 ### Fixed
+- The checker no longer slows to seconds or minutes on hostile HTML or refusal text. Three regular expressions in `evals/check.js` backtracked polynomially (CodeQL `js/polynomial-redos`): the `<link rel="alternate">` match in `checkHtmlRefusal`, the time-unit check on refusal `detail`, and script removal in the `--check-cloaking` text comparison. On 50 KB inputs they took 3.6 s, 8.8 s, and 26 s; they now take a few milliseconds. Script and style removal now runs in one linear pass, also recognizes end tags with whitespace or attributes such as `</script >` (CodeQL `js/bad-tag-filter`), and treats an unterminated script as running to the end of the document.
+- The vendored search validators decoded `&amp;` before other entities, so `&amp;lt;` became `<` instead of `&lt;` (CodeQL `js/double-escaping`). They are re-vendored from the search-audit skill's v9 templates, which decode in a single pass and also handle `&apos;` and numeric references.
+- Release-consistency tests escape the package version fully when building regular expressions (CodeQL `js/incomplete-sanitization`).
 - `SECURITY.md` pointed reporters to GitHub private vulnerability reporting while it was disabled for this repository. Reporting is now enabled, and `SECURITY.md` also names security@paice.work as a fallback.
+- The README, release checklist, `AGENTS.md`, and `CLAUDE.md` told contributors to verify the profile 0.3.0 assistant guide with a current GuideCheck checkout, which reported Level 2 under a later named-script rule. They now match the guide's declared profile and verifier range (2.0.0 after the migration below).
+
+### Changed
+- Assistant guide 2.0.1 updates the `run-live-checker` pin for the new `evals/check.js` bytes. Eight regression tests cover the fixes above (285 tests).
+- The assistant guide moves to GuideCheck profile 2.0.0 (guide 2.0.0). It reaches Level 3 with GuideCheck reference verifier 2.0.0 by pinning `package.json` (for `npm test`) and `evals/check.js` (for the live check) with `exec-sha256`, and adds official-sources and public-information-safety sections. The `evals/test-*.js` files that `npm test` runs are not pinned; the guide and `docs/agentic-surfaces.md` disclose this. Any change to `package.json` or `evals/check.js` now requires a guide update.
+- Adopter revalidation artifacts are retained for 90 days instead of 30.
+- GitHub Actions updated to CodeQL `v4.39.3`, setup-node `v7.1.0`, and upload-artifact `v7.0.2`, all pinned to full SHAs. Dependabot now groups CodeQL action updates into one PR and other action updates into another.
+- `docs/agentic-surfaces.md` records the guide 2.0.0 verification, what the execution pins cover, and the guide 1.1.2 history under both verifiers.
+- `docs/roadmap.md` and `ops/maintenance.md` mark the 1.5.5 and 1.5.6 maintenance tranche delivered, add the assistant-guide modernization decision to the queue, and record the Siteline enablement rescan (7/16, up from 5/16).
+
+### Notes
+- No normative specification changes. Conformance levels, required fields, and response classes are unchanged. Checker results are unchanged except that `--check-cloaking` now ignores script and style text that the previous version kept (end tags with whitespace or attributes, and unterminated elements).
+- The assistant guide's `exec-sha256` pins bind `package.json` and `evals/check.js`; contributors changing either must update the guide.
 
 ## [1.5.6] - 2026-09-23
 

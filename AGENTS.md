@@ -8,7 +8,7 @@ Guidelines for AI agents working on the Graceful Boundaries repository.
 |------|------|
 | `spec.md` | Source of truth. All normative requirements live here. |
 | `evals/check.js` | Live conformance checker and shared validation library. |
-| `evals/test-*.js` | Unit tests (276 tests across 13 files). |
+| `evals/test-*.js` | Unit tests (342 tests across 13 files). |
 | `schema/` | Published JSON Schemas; must stay in sync with spec.md and check.js (enforced by test-schemas.js). |
 | `examples/` | Drop-in middleware and worked limits.json examples; covered by tests. |
 | `bin/cli.js` | npx entry point wrapping check.js. |
@@ -24,6 +24,7 @@ Guidelines for AI agents working on the Graceful Boundaries repository.
 | `sitemap.xml` | Canonical HTML search targets only. Membership is governed by `ops/search-indexing.md`; do not add machine or document surfaces. |
 | `ops/search-indexing.md` | Search index policy, validation lanes, and console action ledger. |
 | `scripts/check-search.mjs` | Offline search contract. Runs in CI after `npm test`. |
+| `scripts/verify-release-tarball.sh` | Structural checks on a release tarball. Called by `publish.yml`; `npm test` runs it against crafted tarballs. |
 | `CHANGELOG.md` | Version history. Append-only. |
 
 ## Before making changes
@@ -34,12 +35,13 @@ Guidelines for AI agents working on the Graceful Boundaries repository.
 
 ## After making changes
 
-1. Run `npm test` — all 200+ tests must pass.
+1. Run `npm test` — all 342 tests must pass.
 2. If you changed `spec.md`: update `CHANGELOG.md` with the change.
 3. If you added new spec requirements: add corresponding tests in `evals/`.
-4. If you changed the checker (`evals/check.js`): verify against a live service with `node evals/check.js https://siteline.to`.
-5. If you changed `assistant-guide.txt`: verify it with GuideCheck and keep the root and `/.well-known/assistant-guide.txt` copies byte-identical.
-6. If you changed `index.html`: verify the page renders correctly.
+4. If you changed the checker (`evals/check.js`): use `node evals/check.js https://siteline.to` as a retirement check. Expect Level 0 with discovery responses 410 and 404. Use the offline fixture for positive Level 4 evidence.
+5. If you changed `package.json` or `evals/check.js`: update the matching `exec-sha256` pin in `assistant-guide.txt` (`npm test` fails until you do), then follow step 6.
+6. If you changed `assistant-guide.txt`: verify it with a GuideCheck verifier inside the guide's declared `verifier-conformance` range (`>=2.0.0, <3.0.0`) and keep the root and `/.well-known/assistant-guide.txt` copies byte-identical.
+7. If you changed `index.html`: verify the page renders correctly.
 
 ## Key rules
 
@@ -52,11 +54,11 @@ Guidelines for AI agents working on the Graceful Boundaries repository.
 
 ## Version bumping
 
-- **PATCH** (1.2.x): typo fixes, documentation clarifications, test additions.
+- **PATCH** (1.5.x): typo fixes, documentation clarifications, test additions.
 - **MINOR** (1.x.0): new spec sections, new conformance checker features, new skills.
 - **MAJOR** (x.0.0): breaking changes to required fields, conformance level definitions, or response format.
 
-Update version in: `spec.md`, `package.json`, `README.md` (badge), `index.html` (footer), `CHANGELOG.md`.
+Follow [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for version surfaces, citations, execution pins, generated text and signed assets. Rebuild from the final reviewed commit after any change to the README or skill files.
 
 ## Files outside the spec bundle
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+"use strict";
 
 /**
  * npx entry point for the Graceful Boundaries conformance checker.
@@ -10,7 +11,7 @@
  * Thin wrapper around evals/check.js. All flags pass through unchanged.
  */
 
-const { main } = require("../evals/check.js");
+const { main, printFatal } = require("../evals/check.js");
 
 // Strip the optional "check" subcommand so check.js sees the URL as the first arg.
 if (process.argv[2] === "check") {
@@ -18,6 +19,6 @@ if (process.argv[2] === "check") {
 }
 
 main({ command: "npx graceful-boundaries check" }).catch((error) => {
-  console.error(error);
+  printFatal(error);
   process.exit(1);
 });

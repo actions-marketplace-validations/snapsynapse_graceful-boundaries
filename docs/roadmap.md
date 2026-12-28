@@ -1,23 +1,21 @@
 # Roadmap
 
-Proposed enhancements for future versions of Graceful Boundaries. These were identified during the v1.1 cycle but deferred to avoid scope expansion before adoption validates the core spec.
+## Inactive at 1.5.9
 
-The current evidence plan is documented in [adoption-validation.md](adoption-validation.md). New normative fields remain gated on repeated implementation evidence.
+Version 1.5.9 is the final planned patch. No further release or feature work is scheduled. The [maintenance record](../ops/maintenance.md) covers distribution and security follow-up. The specification, CLI, Action and examples remain available. A concrete security or compatibility issue can justify a targeted fix.
 
-## Next: Maintenance and Adoption Evidence
+| Proposal | Disposition |
+|---|---|
+| New fields, multiple budgets and agent hints | Deferred. Reopen only for repeated implementation problems that existing guidance cannot address. |
+| Action and Commercial Boundaries | Keep the drafts optional. Require two implementers to validate the fields and threat model before reconsidering. |
+| Adoption study and outreach | Paused. The [ledger](adoption-evidence.md) records one portfolio service and no independent registered adopter. A repeated check of Siteline counts once. |
+| Retry reduction | Unmeasured. The [benchmark](benchmark.md) is a design. It provides no basis for a performance claim. |
+| Tutorial, expanded examples and stack-specific advice | Deferred. Keep the [implementation guide](implementation-guide.md), [worked examples](../examples/) and [conformance guide](../CONFORMANCE.md) available. |
+| DOI and external program enrollment | Outside the sunset scope. Keep [citation metadata](citation.md) and the existing approval gates in [INTENT](../INTENT.md). |
 
-Release 1.5.5 contains the packaging, CI, and citation maintenance tranche. Its remaining delivery checks and ongoing adoption work are tracked in [the maintenance queue](../ops/maintenance.md). Work is sequenced as follows:
+The proposals below preserve design context. Only [spec.md](../spec.md) defines requirements.
 
-| Priority | Work | Completion evidence |
-|---|---|---|
-| 1 | Correct ClawHub upload inventory and MIT-0 consumer licensing, normalize npm metadata, and refresh CI runtimes and action pins | Two-file build, stale-file regression, package consumer smoke, and exact-commit CI without the observed Node 20 action-runtime warnings |
-| 2 | Verify future signed delivery objects and the moving `v1` pointer | Signed commit and annotated tag verification, recorded immutable object IDs, and the [release checklist](../RELEASE_CHECKLIST.md) |
-| 3 | Review Scorecard findings and publish specification-first citation metadata | [Trust review](../ops/trust/scorecard-review.md), validated [citation metadata](citation.md), and GitHub citation UI after delivery |
-| 4 | Collect real adoption and caller-behavior evidence | [Adoption ledger](adoption-evidence.md) and [benchmark design](benchmark.md), with results kept distinct from planned work |
-
-Zenodo connection and DOI publication remain pending creator and archive-scope decisions in [citation guidance](citation.md). OpenSSF Best Practices remains deferred until the GuideCheck pilot supplies a reusable evidence pattern. Neither is a prerequisite for collecting implementation evidence. External outreach follows `INTENT.md` approval and maintainer-fit gates; directory indexing does not count as an independent implementation.
-
-## Current: Action Boundaries
+## Optional draft for Action Boundaries
 
 Graceful Boundaries 1.3 introduced optional extension discovery and a non-normative Action Boundaries draft. The core Level 1 through Level 4 conformance model remains unchanged.
 
@@ -34,7 +32,7 @@ Commercial Boundaries is the first Action Boundaries profile. It focuses on whet
 
 The draft lives in [action-boundaries.md](action-boundaries.md). It should remain optional until real implementers validate the field names and threat model.
 
-## Future Candidate: Expanded Limit Taxonomy
+## Deferred proposal for Expanded Limit Taxonomy
 
 ### Quota and cost-based limits
 
@@ -62,7 +60,7 @@ Graceful Boundaries 1.4 adds optional metadata for common quota, cost, size, tok
 
 **Current status:** Added as optional metadata in 1.4. The request-per-window model still covers the majority of real-world rate limits, and quota or cost metadata should stay optional until adoption validates the field names.
 
-## Future Candidate: Multi-Limit Interactions
+## Deferred proposal for Multi-Limit Interactions
 
 ### Cascade limit disclosure
 
@@ -74,7 +72,10 @@ Many services enforce limits at multiple levels (global, per-key, per-endpoint).
 {
   "error": "rate_limit_exceeded",
   "limitType": "ip-rate",
-  "detail": "..."
+  "limit": "60 requests per IP per minute",
+  "retryAfterSeconds": 30,
+  "detail": "Wait 30 seconds before retrying.",
+  "why": "Per-client limits preserve shared capacity."
 }
 ```
 
@@ -84,9 +85,9 @@ The `limitType` field tells agents which specific limit was exceeded, enabling s
 
 When an endpoint enforces multiple overlapping limits, Graceful Boundaries 1.4 clarifies that `RateLimit: remaining=N` should report the most constraining active limit. Future work may define an extension for reporting multiple simultaneous budgets.
 
-**Why deferred:** These are advanced scenarios that matter at scale but add complexity for initial adopters. The current spec works for the common case (one primary limit per endpoint).
+**Why deferred:** These are advanced scenarios that matter at scale but add complexity for initial adopters. The specification covers the common case (one primary limit per endpoint).
 
-## Future Candidate: Agent-Oriented Enhancements
+## Deferred proposal for Agent-Oriented Enhancements
 
 ### Stack-specific next-step guidance
 
@@ -103,7 +104,12 @@ The discovery endpoint doesn't signal which endpoints are designed for machine c
   "endpoint": "/admin/dashboard",
   "method": "GET",
   "agentCapable": false,
-  "limits": [...]
+  "limits": [{
+    "type": "ip-rate",
+    "maxRequests": 60,
+    "windowSeconds": 60,
+    "description": "60 requests per IP per minute."
+  }]
 }
 ```
 
@@ -117,7 +123,7 @@ When an agent processing a batch gets a 429, it does not know by how much the re
 
 ## Documentation
 
-Security examples for SC-2 through SC-6 and the offline-versus-live eval workflow are part of the maintained documentation set. Citation delivery and adoption evidence remain open as sequenced above. `llms-full.txt` is generated from the specification sources; see `INTENT.md`.
+The documentation includes security examples for SC-2 through SC-6 and the offline and live evaluation procedures. `llms-full.txt` is generated from the specification sources; see `INTENT.md`.
 
 ## Completed
 
@@ -127,6 +133,8 @@ Security examples for SC-2 through SC-6 and the offline-versus-live eval workflo
 - Graceful Boundaries 1.5.4 added concrete before-and-after security examples for SC-2 through SC-6.
 - Graceful Boundaries 1.5.5 corrected ClawHub upload and licensing metadata, refreshed CI action pins and runtimes, and added citation and trust/adoption evidence.
 - Graceful Boundaries 1.5.6 stopped reporting invalid or unreachable targets as Level 0 and made next-step guide and example links resolve outside a checkout.
+- Graceful Boundaries 1.5.7 removed polynomial regular expressions from the checker, migrated the assistant guide to GuideCheck 2.0.0, and added CodeQL, Scorecard, and Dependabot.
+- Graceful Boundaries 1.5.8 kept the checker on the origin it evaluates, bounded and escaped its runs, hardened the middleware examples, and verified release tarball structure before npm publication.
 
 ## Non-Goals
 
